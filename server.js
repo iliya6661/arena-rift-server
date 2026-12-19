@@ -14,8 +14,16 @@ const server = http.createServer((req, res) => {
   if (url === '/health' || url === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
     let players = 0; rooms.forEach(r => players += r.players.size);
-    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 7, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
-    return res.end(JSON.stringify({ ok: true, v: 7, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
+    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 8, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
+    return res.end(JSON.stringify({ ok: true, v: 8, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
+  }
+  if (url === '/lb/submit' || url === '/lb/top') {
+    const hdr = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+    const q = new URL(req.url, 'http://x').searchParams;
+    if (url === '/lb/submit') { res.writeHead(200, hdr); return res.end(JSON.stringify({ ok: lbSubmit(q) })); }
+    const hero = /^[a-z0-9_]{1,16}$/.test(q.get('hero') || '') ? q.get('hero') : '';
+    res.writeHead(200, hdr);
+    return res.end(JSON.stringify(lbTop(String(q.get('pid') || ''), hero)));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Arena Rift server is running');
@@ -44,6 +52,44 @@ setInterval(() => {
 }, 10000);
 
 const clean = (s, n) => String(s == null ? '' : s).replace(/[<>]/g, '').trim().slice(0, n);
+
+// ---------- списки лидеров ----------
+const clampInt = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.floor(num(v))));
+const lbVal = (p, hero) => hero ? ((p.ht && p.ht[hero]) || 0) : (p.trophies || 0);
+let lbCache = {};
+function lbTop(pid, hero) {
+  const key = hero || '*', now = Date.now();
+  let c = lbCache[key];
+  if (!c || now - c.t > 3000) {
+    const arr = [...players.values()].filter(p => p.name && (!hero || lbVal(p, hero) > 0));
+    arr.sort((a, b) => lbVal(b, hero) - lbVal(a, hero) || (a.first || 0) - (b.first || 0));
+    const rank = new Map(); arr.forEach((p, i) => rank.set(p.pid, i + 1));
+    c = lbCache[key] = { t: now, arr, rank };
+  }
+  const top = c.arr.slice(0, 200).map((p, i) => ({ r: i + 1, n: p.name, v: lbVal(p, hero), h: p.hero || 'fighter', me: p.pid === pid ? 1 : 0 }));
+  const mine = players.get(pid);
+  return { ok: true, v: 8, total: c.arr.length, top, me: mine ? { r: c.rank.get(pid) || 0, v: lbVal(mine, hero) } : null };
+}
+function lbSubmit(q) {
+  const pid = String(q.get('pid') || '');
+  if (!/^[a-z0-9]{8,32}$/.test(pid)) return false;
+  let pl = players.get(pid);
+  if (!pl) {
+    if (players.size >= 50000) return false;
+    pl = { pid, name: 'Игрок', trophies: 0, club: null, last: 0, first: Date.now() };
+    players.set(pid, pl);
+  }
+  pl.name = clean(q.get('n'), 12) || pl.name;
+  pl.trophies = clampInt(q.get('tr'), 0, 10000000);
+  pl.hero = clean(q.get('h'), 12) || 'fighter';
+  try {
+    const ht = JSON.parse(q.get('ht') || '{}'), o = {}; let n = 0;
+    for (const k in ht) { if (n++ >= 40) break; if (/^[a-z0-9_]{1,16}$/.test(k)) o[k] = clampInt(ht[k], 0, 100000); }
+    pl.ht = o;
+  } catch (e) {}
+  pl.last = Date.now(); dirty = true; lbCache = {};
+  return true;
+}
 function genTag() {
   const ch = '0289PYLQGRJCUV';
   for (;;) {
@@ -198,7 +244,7 @@ wss.on('connection', (ws) => {
         x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, mode: normMode(m.mode), tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), last: Date.now()
       };
       ws.room = room; room.players.set(id, ws.player); ws.code = code;
-      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 7 });
+      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 8 });
       return;
     }
     if (ws.match && ws.player && BATTLE.has(m.t)) {          // бой: пересылаем участникам матча
@@ -217,7 +263,7 @@ wss.on('connection', (ws) => {
       if (!/^[a-z0-9]{8,32}$/.test(pid)) return;
       ws.pid = pid;
       let pl = players.get(pid);
-      if (!pl) { pl = { pid, name: 'Игрок', trophies: 0, club: null, last: 0 }; players.set(pid, pl); }
+      if (!pl) { pl = { pid, name: 'Игрок', trophies: 0, club: null, last: 0, first: Date.now() }; players.set(pid, pl); }
       pl.name = clean(m.name, 12) || pl.name;
       pl.trophies = Math.max(0, Math.min(10000000, Math.floor(num(m.trophies, pl.trophies))));
       pl.last = Date.now(); dirty = true;
