@@ -17,6 +17,17 @@ const server = http.createServer((req, res) => {
     if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 8, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
     return res.end(JSON.stringify({ ok: true, v: 8, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
   }
+  if (url === '/lb/profile') {
+    const hdr = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+    const pid = String(new URL(req.url, 'http://x').searchParams.get('pid') || '');
+    const pl = players.get(pid);
+    res.writeHead(200, hdr);
+    if (!pl) return res.end(JSON.stringify({ ok: false }));
+    lbTop(pid, '');
+    const club = pl.club && clubs.get(pl.club);
+    return res.end(JSON.stringify({ ok: true, n: pl.name, tr: pl.trophies || 0, h: pl.hero || 'fighter', ht: pl.ht || {},
+      rank: (lbCache['*'] && lbCache['*'].rank.get(pid)) || 0, club: club ? club.name : '' }));
+  }
   if (url === '/lb/submit' || url === '/lb/top') {
     const hdr = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
     const q = new URL(req.url, 'http://x').searchParams;
@@ -57,6 +68,7 @@ const clean = (s, n) => String(s == null ? '' : s).replace(/[<>]/g, '').trim().s
 const clampInt = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.floor(num(v))));
 const lbVal = (p, hero) => hero ? ((p.ht && p.ht[hero]) || 0) : (p.trophies || 0);
 let lbCache = {};
+const frRate = new Map();
 function lbTop(pid, hero) {
   const key = hero || '*', now = Date.now();
   let c = lbCache[key];
@@ -238,8 +250,9 @@ wss.on('connection', (ws) => {
       if (room.players.size >= MAX_PER_ROOM) return send(ws, { t: 'full' });
       const blue = [...room.players.values()].filter(p => p.team === 'blue').length;
       const id = nextId++;
+      ws.fpid = /^[a-z0-9]{8,32}$/.test(String(m.pid || '')) ? String(m.pid) : '';
       ws.player = {
-        id, name: String(m.name || 'Игрок').slice(0, 12), hero: String(m.hero || 'fighter').slice(0, 12),
+        pid: ws.fpid, id, name: String(m.name || 'Игрок').slice(0, 12), hero: String(m.hero || 'fighter').slice(0, 12),
         team: blue <= room.players.size - blue ? 'blue' : 'red',
         x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, mode: normMode(m.mode), tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), last: Date.now()
       };
@@ -273,6 +286,18 @@ wss.on('connection', (ws) => {
     if (typeof m.t === 'string' && m.t.startsWith('club_') && ws.pid) return clubMsg(ws, m);
     if (!ws.player) return;
     const p = ws.player;
+
+    if (m.t === 'fr_req' || m.t === 'fr_acc') {            // дружба: заявка / принятие
+      const to = String(m.to || '');
+      if (!ws.fpid || !/^[a-z0-9]{8,32}$/.test(to) || to === ws.fpid) return;
+      const key = m.t + ws.fpid + to, now = Date.now();
+      if ((frRate.get(key) || 0) > now - 8000) return;
+      if (frRate.size > 5000) frRate.clear();
+      frRate.set(key, now);
+      const out = JSON.stringify({ t: m.t, from: { pid: ws.fpid, n: p.name, tr: p.tr || 0, h: p.hero } });
+      for (const c of wss.clients) if (c.readyState === 1 && (c.fpid === to || c.pid === to)) c.send(out);
+      return;
+    }
 
     if (m.t === 'state') {          // позиция и состояние бойца
       p.x = num(m.x); p.z = num(m.z); p.a = num(m.a);
@@ -414,7 +439,7 @@ setInterval(() => {
     lefts[md] = Math.max(0, Math.ceil((MM_WAIT - (now - pool.t0)) / 1000));
   }
   for (const [code, room] of rooms) {
-    const list = [...room.players.values()].map(p => ({ id: p.id, n: p.name, h: p.hero, tm: p.team, x: p.x, z: p.z, a: p.a, hp: p.hp, mx: p.max, al: p.alive, rd: p.ready ? 1 : 0, tr: p.tr || 0 }));
+    const list = [...room.players.values()].map(p => ({ id: p.id, n: p.name, h: p.hero, tm: p.team, x: p.x, z: p.z, a: p.a, hp: p.hp, mx: p.max, al: p.alive, rd: p.ready ? 1 : 0, tr: p.tr || 0, pd: p.pid || '' }));
     const msg = JSON.stringify({ t: 'snap', p: list, ts: now, lead: roomLead(room), md: roomMode(room), mm: queue.has(code) ? (() => { const md = roomMode(room); return { n: poolCount(md), left: lefts[md], mode: md }; })() : null });
     for (const c of wss.clients) if (c.room === room && c.readyState === 1) c.send(msg);
   }
