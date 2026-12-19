@@ -14,8 +14,8 @@ const server = http.createServer((req, res) => {
   if (url === '/health' || url === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
     let players = 0; rooms.forEach(r => players += r.players.size);
-    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 6, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
-    return res.end(JSON.stringify({ ok: true, v: 6, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
+    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 7, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
+    return res.end(JSON.stringify({ ok: true, v: 7, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Arena Rift server is running');
@@ -195,10 +195,10 @@ wss.on('connection', (ws) => {
       ws.player = {
         id, name: String(m.name || 'Игрок').slice(0, 12), hero: String(m.hero || 'fighter').slice(0, 12),
         team: blue <= room.players.size - blue ? 'blue' : 'red',
-        x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), last: Date.now()
+        x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, mode: normMode(m.mode), tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), last: Date.now()
       };
       ws.room = room; room.players.set(id, ws.player); ws.code = code;
-      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 6 });
+      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 7 });
       return;
     }
     if (ws.match && ws.player && BATTLE.has(m.t)) {          // бой: пересылаем участникам матча
@@ -211,7 +211,7 @@ wss.on('connection', (ws) => {
       });
       return;
     }
-    if (m.t === 'bend') { leaveMatch(ws, false); return; }
+    if (m.t === 'bend') { leaveMatch(ws, true); return; }
     if (m.t === 'hello') {
       const pid = String(m.pid || '');
       if (!/^[a-z0-9]{8,32}$/.test(pid)) return;
@@ -231,9 +231,9 @@ wss.on('connection', (ws) => {
     if (m.t === 'state') {          // позиция и состояние бойца
       p.x = num(m.x); p.z = num(m.z); p.a = num(m.a);
       p.hp = num(m.hp, p.hp); p.max = num(m.max, p.max); p.alive = !!m.alive;
-      p.hero = String(m.hero || p.hero).slice(0, 12); if (m.tr !== undefined) p.tr = Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))); p.last = Date.now();
+      p.hero = String(m.hero || p.hero).slice(0, 12); if (m.mode) p.mode = normMode(m.mode); if (m.tr !== undefined) p.tr = Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))); p.last = Date.now();
     } else if (m.t === 'ready') {
-      p.ready = !!m.v; syncQueue(ws.code, ws.room);
+      p.ready = !!m.v; if (m.mode) p.mode = normMode(m.mode); syncQueue(ws.code, ws.room);
     } else if (m.t === 'shoot') {   // выстрел, чтобы остальные увидели снаряд
       const ev = { t: 'shoot', id: p.id, x: num(m.x), z: num(m.z), a: num(m.a), dmg: num(m.dmg) };
       for (const c of wss.clients) if (c !== ws && c.room === ws.room) send(c, ev);
@@ -259,7 +259,19 @@ wss.on('connection', (ws) => {
 // подбор игроков
 const MM_WAIT = 10000, MAX_TEAM = 3;
 const queue = new Map();            // code -> room (все игроки комнаты нажали «Готов»)
-const pool = { last: 0, t0: Date.now() };
+const MODES = ['bounty', 'knockout'];
+const normMode = v => (MODES.includes(v) ? v : 'bounty');
+const pools = { bounty: { last: 0, t0: Date.now() }, knockout: { last: 0, t0: Date.now() } };
+function roomLead(room) {
+  let best = null;
+  for (const p of room.players.values()) if (!best || p.id < best.id) best = p;
+  return best ? best.id : 0;
+}
+function roomMode(room) {
+  let best = null;
+  for (const p of room.players.values()) if (!best || p.id < best.id) best = p;
+  return best ? normMode(best.mode) : 'bounty';
+}
 function allReady(room) {
   if (!room.players.size) return false;
   for (const p of room.players.values()) if (!p.ready) return false;
@@ -269,7 +281,7 @@ function syncQueue(code, room) {
   if (room && allReady(room)) { if (!queue.has(code)) queue.set(code, room); }
   else queue.delete(code);
 }
-function poolCount() { let n = 0; queue.forEach(r => { n += r.players.size; }); return n; }
+function poolCount(mode) { let n = 0; queue.forEach(r => { if (!mode || roomMode(r) === mode) n += r.players.size; }); return n; }
 const BOT_HEROES = ['tank', 'sniper', 'fighter', 'bruiser', 'ranger', 'mage', 'golem', 'knight', 'bomber', 'falcon', 'ninja', 'pyro'];
 const BOT_NAMES = ['Бот Рекс', 'Бот Лис', 'Бот Вихрь', 'Бот Тень', 'Бот Глыба', 'Бот Искра'];
 const BATTLE = new Set(['bs', 'bf', 'bh', 'bd']);   // сообщения боя, которые сервер пересылает участникам матча
@@ -288,9 +300,10 @@ function leaveMatch(ws, notify) {
   match.clients.forEach(c => { if (c.readyState === 1) c.send(msg); });
 }
 
-function startMatch() {
+function startMatch(mode) {
   const T = { blue: [], red: [] };
-  const parties = [...queue.values()].map(r => [...r.players.values()]).sort((a, b) => b.length - a.length);
+  const picked = [...queue.entries()].filter(([c, r]) => roomMode(r) === mode);
+  const parties = picked.map(([c, r]) => [...r.players.values()]).sort((a, b) => b.length - a.length);
   for (const pt of parties) {
     if (pt.length > MAX_TEAM) {
       for (const p of pt) T[T.blue.length <= T.red.length ? 'blue' : 'red'].push(p);
@@ -302,7 +315,7 @@ function startMatch() {
     T[side].push(...pt);
   }
   // состав матча: 6 мест, свободные занимают боты
-  const match = { id: ++matchId, clients: new Set(), slots: [], host: 0 };
+  const match = { id: ++matchId, mode, clients: new Set(), slots: [], host: 0 };
   let bi = 0;
   for (const team of ['blue', 'red']) {
     for (let i = 0; i < 3; i++) {
@@ -319,21 +332,20 @@ function startMatch() {
     const mine = match.slots.find(s => s.id === c.player.id);
     if (!mine) {
       const side = T.blue.includes(c.player) ? 'blue' : (T.red.includes(c.player) ? 'red' : null);
-      if (side) send(c, { t: 'start', team: side, allies: [], enemies: [] });   // не хватило места — бой с ботами без сети
+      if (side) send(c, { t: 'start', team: side, mode, allies: [], enemies: [] });   // не хватило места — бой с ботами без сети
       continue;
     }
     leaveMatch(c, false);
     c.match = match; match.clients.add(c);
     send(c, {
-      t: 'start', mid: match.id, host: match.host, team: mine.team, me: { slot: mine.slot, team: mine.team },
+      t: 'start', mid: match.id, mode, host: match.host, team: mine.team, me: { slot: mine.slot, team: mine.team },
       allies: match.slots.filter(s => s.team === mine.team && s.slot !== mine.slot).map(info),
       enemies: match.slots.filter(s => s.team !== mine.team).map(info)
     });
   }
   if (match.clients.size) matches.add(match);
-  queue.forEach(r => r.players.forEach(p => { p.ready = false; }));
-  queue.clear();
-  pool.last = 0;
+  picked.forEach(([c, r]) => { r.players.forEach(p => { p.ready = false; }); queue.delete(c); });
+  pools[mode].last = 0;
 }
 
 // снимки состояния
@@ -344,18 +356,20 @@ setInterval(() => {
     for (const [id, p] of room.players) if (now - p.last > 15000) { room.players.delete(id); pruned = true; }
     if (pruned) syncQueue(code, room);
   }
-  const cnt = poolCount();
-  if (!cnt) { pool.last = 0; pool.t0 = now; }
-  else {
-    if (cnt > pool.last) pool.t0 = now;
-    pool.last = cnt;
-    if (cnt >= 6 || now - pool.t0 >= MM_WAIT) startMatch();
+  const lefts = {};
+  for (const md of MODES) {
+    const pool = pools[md], cnt = poolCount(md);
+    if (!cnt) { pool.last = 0; pool.t0 = now; }
+    else {
+      if (cnt > pool.last) pool.t0 = now;
+      pool.last = cnt;
+      if (cnt >= 6 || now - pool.t0 >= MM_WAIT) startMatch(md);
+    }
+    lefts[md] = Math.max(0, Math.ceil((MM_WAIT - (now - pool.t0)) / 1000));
   }
-  const left = Math.max(0, Math.ceil((MM_WAIT - (now - pool.t0)) / 1000));
-  const cnt2 = poolCount();
   for (const [code, room] of rooms) {
     const list = [...room.players.values()].map(p => ({ id: p.id, n: p.name, h: p.hero, tm: p.team, x: p.x, z: p.z, a: p.a, hp: p.hp, mx: p.max, al: p.alive, rd: p.ready ? 1 : 0, tr: p.tr || 0 }));
-    const msg = JSON.stringify({ t: 'snap', p: list, ts: now, mm: queue.has(code) ? { n: cnt2, left } : null });
+    const msg = JSON.stringify({ t: 'snap', p: list, ts: now, lead: roomLead(room), md: roomMode(room), mm: queue.has(code) ? (() => { const md = roomMode(room); return { n: poolCount(md), left: lefts[md], mode: md }; })() : null });
     for (const c of wss.clients) if (c.room === room && c.readyState === 1) c.send(msg);
   }
 }, TICK_MS);
