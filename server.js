@@ -337,7 +337,8 @@ wss.on('connection', (ws) => {
 // подбор игроков
 const MM_WAIT = 10000, MAX_TEAM = 3;
 const queue = new Map();            // code -> room (все игроки комнаты нажали «Готов»)
-const MODES = ['bounty', 'knockout', 'ranked', 'showdown:solo', 'showdown:duo', 'showdown:trio', 'friendly:bounty', 'friendly:knockout'];
+const TEAM_MODES = ['bounty', 'knockout', 'crystals', 'zone', 'ball'];
+const MODES = [...TEAM_MODES, 'ranked', 'showdown:solo', 'showdown:duo', 'showdown:trio', ...TEAM_MODES.map(m => 'friendly:' + m)];
 const isFr = m => String(m).startsWith('friendly');
 const SD_CFG = { 'showdown:solo': { teams: 10, size: 1 }, 'showdown:duo': { teams: 5, size: 2 }, 'showdown:trio': { teams: 3, size: 3 } };
 const capOf = m => (SD_CFG[m] ? SD_CFG[m].teams * SD_CFG[m].size : 6);
@@ -366,7 +367,7 @@ function syncQueue(code, room) {
 function poolCount(mode) { let n = 0; queue.forEach(r => { if (mode ? roomMode(r) === mode : !isFr(roomMode(r))) n += r.players.size; }); return n; }
 const BOT_HEROES = ['tank', 'sniper', 'fighter', 'bruiser', 'ranger', 'mage', 'golem', 'knight', 'bomber', 'falcon', 'ninja', 'pyro'];
 const BOT_NAMES = ['Бот Рекс', 'Бот Лис', 'Бот Вихрь', 'Бот Тень', 'Бот Глыба', 'Бот Искра', 'Бот Гром', 'Бот Вега', 'Бот Ёж', 'Бот Зефир', 'Бот Квазар', 'Бот Орбита'];
-const BATTLE = new Set(['bs', 'bf', 'bh', 'bd']);   // сообщения боя, которые сервер пересылает участникам матча
+const BATTLE = new Set(['bs', 'bf', 'bh', 'bd', 'mx', 'mk', 'mf']);   // сообщения боя, которые сервер пересылает участникам матча
 const matches = new Set();
 let matchId = 0;
 
@@ -434,7 +435,7 @@ function startMatch(mode, only) {
   if (!take.length) return;
   const parties = take.map(([c, r]) => [...r.players.values()]).sort((a, b) => b.length - a.length);
   const sdc = SD_CFG[mode];
-  const actual = mode === 'ranked' ? (Math.random() < 0.5 ? 'bounty' : 'knockout') : (sdc ? 'showdown' : (isFr(mode) ? mode.split(':')[1] : mode));
+  const actual = mode === 'ranked' ? TEAM_MODES[Math.floor(Math.random() * TEAM_MODES.length)] : (sdc ? 'showdown' : (isFr(mode) ? mode.split(':')[1] : mode));
   const match = { id: ++matchId, mode: actual, clients: new Set(), slots: [], host: 0 };
   if (sdc) buildShowdown(match, parties, sdc); else build3v3(match, parties);
   const humans = match.slots.filter(s => !s.bot);
