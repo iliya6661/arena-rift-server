@@ -14,8 +14,8 @@ const server = http.createServer((req, res) => {
   if (url === '/health' || url === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
     let players = 0; rooms.forEach(r => players += r.players.size);
-    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 10, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
-    return res.end(JSON.stringify({ ok: true, v: 10, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
+    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 11, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
+    return res.end(JSON.stringify({ ok: true, v: 11, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
   }
   if (url === '/lb/profile') {
     const hdr = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
@@ -87,7 +87,7 @@ function lbTop(pid, hero) {
   }
   const top = c.arr.slice(0, 200).map((p, i) => ({ r: i + 1, n: p.name, v: lbVal(p, hero), h: p.hero || 'fighter', me: p.pid === pid ? 1 : 0 }));
   const mine = players.get(pid);
-  return { ok: true, v: 10, total: c.arr.length, top, me: mine ? { r: c.rank.get(pid) || 0, v: lbVal(mine, hero) } : null };
+  return { ok: true, v: 11, total: c.arr.length, top, me: mine ? { r: c.rank.get(pid) || 0, v: lbVal(mine, hero) } : null };
 }
 function lbSubmit(q) {
   const pid = String(q.get('pid') || '');
@@ -264,7 +264,7 @@ wss.on('connection', (ws) => {
         x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, mode: normMode(m.mode), tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), last: Date.now()
       };
       ws.room = room; room.players.set(id, ws.player); ws.code = code;
-      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 10 });
+      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 11 });
       return;
     }
     if (ws.match && ws.player && BATTLE.has(m.t)) {          // бой: пересылаем участникам матча
@@ -291,8 +291,35 @@ wss.on('connection', (ws) => {
       return sendClub(ws);
     }
     if (typeof m.t === 'string' && m.t.startsWith('club_') && ws.pid) return clubMsg(ws, m);
+    if (ws.pid && (m.t === 'soc_fr' || m.t === 'soc_inv')) {      // друзья и приглашения в команду (через постоянное соединение)
+      const to = String(m.to || '');
+      if (!/^[a-z0-9]{8,32}$/.test(to) || to === ws.pid) return;
+      const key = m.t + ws.pid + to, now = Date.now();
+      if ((frRate.get(key) || 0) > now - 5000) return;
+      if (frRate.size > 5000) frRate.clear();
+      frRate.set(key, now);
+      const pl = players.get(ws.pid) || { name: 'Игрок', trophies: 0 };
+      const from = { pid: ws.pid, n: pl.name, tr: pl.trophies || 0 };
+      const out = JSON.stringify(m.t === 'soc_fr'
+        ? { t: m.kind === 'acc' ? 'fr_acc' : 'fr_req', from }
+        : { t: 'team_inv', from, code: String(m.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) });
+      let sent = false;
+      const target = online.get(to);
+      if (target && target.readyState === 1) { target.send(out); sent = true; }
+      for (const c of wss.clients) if (c !== target && c.readyState === 1 && (c.fpid === to || c.pid === to)) { c.send(out); sent = true; }
+      return send(ws, { t: 'soc_ack', to, ok: sent, kind: m.t });
+    }
     if (!ws.player) return;
     const p = ws.player;
+
+    if (m.t === 'tchat') {                                  // чат команды (комнаты)
+      const text = clean(m.text, 120), now = Date.now();
+      if (!text || (p.lastChat || 0) > now - 600) return;
+      p.lastChat = now;
+      const out = JSON.stringify({ t: 'tchat', id: p.id, n: p.name, text });
+      for (const c of wss.clients) if (c.readyState === 1 && c.room === ws.room) c.send(out);
+      return;
+    }
 
     if (m.t === 'fr_req' || m.t === 'fr_acc') {            // дружба: заявка / принятие
       const to = String(m.to || '');
