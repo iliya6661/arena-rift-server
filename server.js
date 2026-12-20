@@ -14,8 +14,8 @@ const server = http.createServer((req, res) => {
   if (url === '/health' || url === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
     let players = 0; rooms.forEach(r => players += r.players.size);
-    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 11, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
-    return res.end(JSON.stringify({ ok: true, v: 11, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
+    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 12, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
+    return res.end(JSON.stringify({ ok: true, v: 12, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
   }
   if (url === '/lb/profile') {
     const hdr = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
@@ -69,6 +69,7 @@ setInterval(() => {
   try { fs.writeFileSync(DB_FILE, JSON.stringify({ players: [...players.values()], clubs: [...clubs.values()] })); } catch (e) {}
 }, 10000);
 
+const cleanCard = s => String(s || '').replace(/[^a-z0-9.\-]/gi, '').slice(0, 32);
 const clean = (s, n) => String(s == null ? '' : s).replace(/[<>]/g, '').trim().slice(0, n);
 
 // ---------- списки лидеров ----------
@@ -87,7 +88,7 @@ function lbTop(pid, hero) {
   }
   const top = c.arr.slice(0, 200).map((p, i) => ({ r: i + 1, n: p.name, v: lbVal(p, hero), h: p.hero || 'fighter', me: p.pid === pid ? 1 : 0 }));
   const mine = players.get(pid);
-  return { ok: true, v: 11, total: c.arr.length, top, me: mine ? { r: c.rank.get(pid) || 0, v: lbVal(mine, hero) } : null };
+  return { ok: true, v: 12, total: c.arr.length, top, me: mine ? { r: c.rank.get(pid) || 0, v: lbVal(mine, hero) } : null };
 }
 function lbSubmit(q) {
   const pid = String(q.get('pid') || '');
@@ -259,12 +260,12 @@ wss.on('connection', (ws) => {
       const id = nextId++;
       ws.fpid = /^[a-z0-9]{8,32}$/.test(String(m.pid || '')) ? String(m.pid) : '';
       ws.player = {
-        pid: ws.fpid, id, name: String(m.name || 'Игрок').slice(0, 12), hero: String(m.hero || 'fighter').slice(0, 12),
+        pid: ws.fpid, id, card: cleanCard(m.card), name: String(m.name || 'Игрок').slice(0, 12), hero: String(m.hero || 'fighter').slice(0, 12),
         team: blue <= room.players.size - blue ? 'blue' : 'red',
         x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, mode: normMode(m.mode), tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), last: Date.now()
       };
       ws.room = room; room.players.set(id, ws.player); ws.code = code;
-      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 11 });
+      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 12 });
       return;
     }
     if (ws.match && ws.player && BATTLE.has(m.t)) {          // бой: пересылаем участникам матча
@@ -338,7 +339,7 @@ wss.on('connection', (ws) => {
       p.hp = num(m.hp, p.hp); p.max = num(m.max, p.max); p.alive = !!m.alive;
       p.hero = String(m.hero || p.hero).slice(0, 12); if (m.mode) p.mode = normMode(m.mode); if (m.tr !== undefined) p.tr = Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))); p.last = Date.now();
     } else if (m.t === 'ready') {
-      p.ready = !!m.v; if (m.mode) p.mode = normMode(m.mode); syncQueue(ws.code, ws.room);
+      p.ready = !!m.v; if (typeof m.card === 'string') p.card = cleanCard(m.card); if (m.mode) p.mode = normMode(m.mode); syncQueue(ws.code, ws.room);
     } else if (m.t === 'shoot') {   // выстрел, чтобы остальные увидели снаряд
       const ev = { t: 'shoot', id: p.id, x: num(m.x), z: num(m.z), a: num(m.a), dmg: num(m.dmg) };
       for (const c of wss.clients) if (c !== ws && c.room === ws.room) send(c, ev);
@@ -426,7 +427,7 @@ function build3v3(match, parties) {
   for (const team of ['blue', 'red']) {
     for (let i = 0; i < 3; i++) {
       const p = T[team][i], slot = (team === 'blue' ? 0 : 3) + i;
-      if (p) { p.slot = slot; match.slots.push({ slot, team, id: p.id, n: p.name, h: p.hero, pd: p.pid || '', bot: false }); }
+      if (p) { p.slot = slot; match.slots.push({ slot, team, id: p.id, n: p.name, h: p.hero, pd: p.pid || '', cd: p.card || '', bot: false }); }
       else match.slots.push({ slot, team, id: null, n: BOT_NAMES[bi++ % BOT_NAMES.length], h: BOT_HEROES[Math.floor(Math.random() * BOT_HEROES.length)], bot: true });
     }
   }
@@ -443,7 +444,7 @@ function buildShowdown(match, parties, cfg) {
   teams.forEach((t, gt) => {
     for (let m = 0; m < cfg.size; m++) {
       const p = t[m];
-      if (p) { p.slot = slot; match.slots.push({ slot, gt, id: p.id, n: p.name, h: p.hero, pd: p.pid || '', bot: false }); }
+      if (p) { p.slot = slot; match.slots.push({ slot, gt, id: p.id, n: p.name, h: p.hero, pd: p.pid || '', cd: p.card || '', bot: false }); }
       else match.slots.push({ slot, gt, id: null, n: BOT_NAMES[bi++ % BOT_NAMES.length], h: BOT_HEROES[Math.floor(Math.random() * BOT_HEROES.length)], bot: true });
       slot++;
     }
@@ -467,7 +468,7 @@ function startMatch(mode, only) {
   if (sdc) buildShowdown(match, parties, sdc); else build3v3(match, parties);
   const humans = match.slots.filter(s => !s.bot);
   match.host = humans.length ? Math.min(...humans.map(s => s.id)) : 0;
-  const info = s => ({ n: s.n, h: s.h, slot: s.slot, id: s.id, bot: s.bot, gt: s.gt, pd: s.pd || '' });
+  const info = s => ({ n: s.n, h: s.h, slot: s.slot, id: s.id, bot: s.bot, gt: s.gt, pd: s.pd || '', cd: s.cd || '' });
   for (const c of wss.clients) {
     if (!c.player || c.readyState !== 1) continue;
     const mine = match.slots.find(s => s.id === c.player.id);
