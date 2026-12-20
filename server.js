@@ -14,8 +14,8 @@ const server = http.createServer((req, res) => {
   if (url === '/health' || url === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
     let players = 0; rooms.forEach(r => players += r.players.size);
-    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 12, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
-    return res.end(JSON.stringify({ ok: true, v: 12, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
+    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 13, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
+    return res.end(JSON.stringify({ ok: true, v: 13, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
   }
   if (url === '/lb/profile') {
     const hdr = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
@@ -88,7 +88,7 @@ function lbTop(pid, hero) {
   }
   const top = c.arr.slice(0, 200).map((p, i) => ({ r: i + 1, n: p.name, v: lbVal(p, hero), h: p.hero || 'fighter', me: p.pid === pid ? 1 : 0 }));
   const mine = players.get(pid);
-  return { ok: true, v: 12, total: c.arr.length, top, me: mine ? { r: c.rank.get(pid) || 0, v: lbVal(mine, hero) } : null };
+  return { ok: true, v: 13, total: c.arr.length, top, me: mine ? { r: c.rank.get(pid) || 0, v: lbVal(mine, hero) } : null };
 }
 function lbSubmit(q) {
   const pid = String(q.get('pid') || '');
@@ -265,7 +265,15 @@ wss.on('connection', (ws) => {
         x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, mode: normMode(m.mode), tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), last: Date.now()
       };
       ws.room = room; room.players.set(id, ws.player); ws.code = code;
-      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 12 });
+      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 13 });
+      return;
+    }
+    if (ws.match && ws.player && m.t === 'rm') {             // «ещё раз»: голоса игроков
+      ws.rm = !!m.v;
+      const out = JSON.stringify({ t: 'rm', from: ws.player.id, v: ws.rm ? 1 : 0 });
+      const cl = [...ws.match.clients].filter(c => c.readyState === 1);
+      cl.forEach(c => { if (c !== ws) c.send(out); });
+      if (cl.length >= 2 && cl.length === ws.match.humans && cl.every(c => c.rm)) rematch(ws.match);
       return;
     }
     if (ws.match && ws.player && BATTLE.has(m.t)) {          // бой: пересылаем участникам матча
@@ -450,6 +458,41 @@ function buildShowdown(match, parties, cfg) {
     }
   });
 }
+function sendStarts(match, only) {
+  const mode = match.key, sdc = match.sdc, actual = match.mode;
+  const info = s => ({ n: s.n, h: s.h, slot: s.slot, id: s.id, bot: s.bot, gt: s.gt, pd: s.pd || '', cd: s.cd || '' });
+  for (const c of wss.clients) {
+    if (!c.player || c.readyState !== 1) continue;
+    if (only && !only.has(c)) continue;
+    const mine = match.slots.find(s => s.id === c.player.id);
+    if (!mine) continue;
+    leaveMatch(c, false);
+    c.rm = false;
+    c.match = match; match.clients.add(c);
+    const base = { t: 'start', mid: match.id, mode: actual, host: match.host, ranked: mode === 'ranked' ? 1 : 0, friendly: isFr(mode) ? 1 : 0 };
+    if (sdc) {
+      send(c, Object.assign(base, {
+        sd: { v: mode.split(':')[1], teams: sdc.teams, size: sdc.size }, team: 'blue', me: { slot: mine.slot, team: 'blue', gt: mine.gt },
+        allies: match.slots.filter(s => s.gt === mine.gt && s.slot !== mine.slot).map(info),
+        enemies: match.slots.filter(s => s.gt !== mine.gt).map(info)
+      }));
+    } else {
+      send(c, Object.assign(base, {
+        team: mine.team, me: { slot: mine.slot, team: mine.team },
+        allies: match.slots.filter(s => s.team === mine.team && s.slot !== mine.slot).map(info),
+        enemies: match.slots.filter(s => s.team !== mine.team).map(info)
+      }));
+    }
+  }
+  if (match.clients.size) matches.add(match);
+}
+function rematch(old) {
+  const only = new Set([...old.clients].filter(c => c.readyState === 1));
+  const match = { id: ++matchId, mode: old.mode, key: old.key, sdc: old.sdc, clients: new Set(), slots: old.slots.map(x => Object.assign({}, x)), host: old.host, humans: old.humans };
+  const hs = match.slots.filter(x => !x.bot).map(x => x.id).filter(id => [...only].some(c => c.player && c.player.id === id));
+  match.host = hs.length ? Math.min(...hs) : 0;
+  sendStarts(match, only);
+}
 function startMatch(mode, only) {
   const cap = capOf(mode);
   const take = [];
@@ -468,28 +511,8 @@ function startMatch(mode, only) {
   if (sdc) buildShowdown(match, parties, sdc); else build3v3(match, parties);
   const humans = match.slots.filter(s => !s.bot);
   match.host = humans.length ? Math.min(...humans.map(s => s.id)) : 0;
-  const info = s => ({ n: s.n, h: s.h, slot: s.slot, id: s.id, bot: s.bot, gt: s.gt, pd: s.pd || '', cd: s.cd || '' });
-  for (const c of wss.clients) {
-    if (!c.player || c.readyState !== 1) continue;
-    const mine = match.slots.find(s => s.id === c.player.id);
-    if (!mine) continue;
-    leaveMatch(c, false);
-    c.match = match; match.clients.add(c);
-    const base = { t: 'start', mid: match.id, mode: actual, host: match.host, ranked: mode === 'ranked' ? 1 : 0, friendly: isFr(mode) ? 1 : 0 };
-    if (sdc) {
-      send(c, Object.assign(base, {
-        sd: { v: mode.split(':')[1], teams: sdc.teams, size: sdc.size }, team: 'blue', me: { slot: mine.slot, team: 'blue', gt: mine.gt },
-        allies: match.slots.filter(s => s.gt === mine.gt && s.slot !== mine.slot).map(info),
-        enemies: match.slots.filter(s => s.gt !== mine.gt).map(info)
-      }));
-    } else {
-      send(c, Object.assign(base, {
-        team: mine.team, me: { slot: mine.slot, team: mine.team },
-        allies: match.slots.filter(s => s.team === mine.team && s.slot !== mine.slot).map(info),
-        enemies: match.slots.filter(s => s.team !== mine.team).map(info)
-      }));
-    }
-  }
+  match.key = mode; match.sdc = sdc; match.humans = humans.length;
+  sendStarts(match, null);
   if (match.clients.size) matches.add(match);
   take.forEach(([c, r]) => { r.players.forEach(p => { p.ready = false; }); queue.delete(c); });
 }
