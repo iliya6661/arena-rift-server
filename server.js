@@ -14,8 +14,8 @@ const server = http.createServer((req, res) => {
   if (url === '/health' || url === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
     let players = 0; rooms.forEach(r => players += r.players.size);
-    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 8, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
-    return res.end(JSON.stringify({ ok: true, v: 8, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
+    if (url === '/stats') return res.end(JSON.stringify({ ok: true, v: 9, online: wss.clients.size, searching: poolCount(), battles: matches.size }));
+    return res.end(JSON.stringify({ ok: true, v: 9, rooms: rooms.size, players, searching: poolCount(), battles: matches.size }));
   }
   if (url === '/lb/profile') {
     const hdr = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
@@ -80,7 +80,7 @@ function lbTop(pid, hero) {
   }
   const top = c.arr.slice(0, 200).map((p, i) => ({ r: i + 1, n: p.name, v: lbVal(p, hero), h: p.hero || 'fighter', me: p.pid === pid ? 1 : 0 }));
   const mine = players.get(pid);
-  return { ok: true, v: 8, total: c.arr.length, top, me: mine ? { r: c.rank.get(pid) || 0, v: lbVal(mine, hero) } : null };
+  return { ok: true, v: 9, total: c.arr.length, top, me: mine ? { r: c.rank.get(pid) || 0, v: lbVal(mine, hero) } : null };
 }
 function lbSubmit(q) {
   const pid = String(q.get('pid') || '');
@@ -257,7 +257,7 @@ wss.on('connection', (ws) => {
         x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, mode: normMode(m.mode), tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), last: Date.now()
       };
       ws.room = room; room.players.set(id, ws.player); ws.code = code;
-      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 8 });
+      send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 9 });
       return;
     }
     if (ws.match && ws.player && BATTLE.has(m.t)) {          // бой: пересылаем участникам матча
@@ -330,9 +330,12 @@ wss.on('connection', (ws) => {
 // подбор игроков
 const MM_WAIT = 10000, MAX_TEAM = 3;
 const queue = new Map();            // code -> room (все игроки комнаты нажали «Готов»)
-const MODES = ['bounty', 'knockout'];
+const MODES = ['bounty', 'knockout', 'ranked', 'showdown:solo', 'showdown:duo', 'showdown:trio'];
+const SD_CFG = { 'showdown:solo': { teams: 10, size: 1 }, 'showdown:duo': { teams: 5, size: 2 }, 'showdown:trio': { teams: 3, size: 3 } };
+const capOf = m => (SD_CFG[m] ? SD_CFG[m].teams * SD_CFG[m].size : 6);
 const normMode = v => (MODES.includes(v) ? v : 'bounty');
-const pools = { bounty: { last: 0, t0: Date.now() }, knockout: { last: 0, t0: Date.now() } };
+const pools = {};
+MODES.forEach(m => { pools[m] = { last: 0, t0: Date.now() }; });
 function roomLead(room) {
   let best = null;
   for (const p of room.players.values()) if (!best || p.id < best.id) best = p;
@@ -354,7 +357,7 @@ function syncQueue(code, room) {
 }
 function poolCount(mode) { let n = 0; queue.forEach(r => { if (!mode || roomMode(r) === mode) n += r.players.size; }); return n; }
 const BOT_HEROES = ['tank', 'sniper', 'fighter', 'bruiser', 'ranger', 'mage', 'golem', 'knight', 'bomber', 'falcon', 'ninja', 'pyro'];
-const BOT_NAMES = ['Бот Рекс', 'Бот Лис', 'Бот Вихрь', 'Бот Тень', 'Бот Глыба', 'Бот Искра'];
+const BOT_NAMES = ['Бот Рекс', 'Бот Лис', 'Бот Вихрь', 'Бот Тень', 'Бот Глыба', 'Бот Искра', 'Бот Гром', 'Бот Вега', 'Бот Ёж', 'Бот Зефир', 'Бот Квазар', 'Бот Орбита'];
 const BATTLE = new Set(['bs', 'bf', 'bh', 'bd']);   // сообщения боя, которые сервер пересылает участникам матча
 const matches = new Set();
 let matchId = 0;
@@ -371,10 +374,8 @@ function leaveMatch(ws, notify) {
   match.clients.forEach(c => { if (c.readyState === 1) c.send(msg); });
 }
 
-function startMatch(mode) {
+function build3v3(match, parties) {
   const T = { blue: [], red: [] };
-  const picked = [...queue.entries()].filter(([c, r]) => roomMode(r) === mode);
-  const parties = picked.map(([c, r]) => [...r.players.values()]).sort((a, b) => b.length - a.length);
   for (const pt of parties) {
     if (pt.length > MAX_TEAM) {
       for (const p of pt) T[T.blue.length <= T.red.length ? 'blue' : 'red'].push(p);
@@ -385,8 +386,6 @@ function startMatch(mode) {
     if (T[side].length + pt.length > MAX_TEAM && T[other].length + pt.length <= MAX_TEAM) side = other;
     T[side].push(...pt);
   }
-  // состав матча: 6 мест, свободные занимают боты
-  const match = { id: ++matchId, mode, clients: new Set(), slots: [], host: 0 };
   let bi = 0;
   for (const team of ['blue', 'red']) {
     for (let i = 0; i < 3; i++) {
@@ -395,28 +394,66 @@ function startMatch(mode) {
       else match.slots.push({ slot, team, id: null, n: BOT_NAMES[bi++ % BOT_NAMES.length], h: BOT_HEROES[Math.floor(Math.random() * BOT_HEROES.length)], bot: true });
     }
   }
+}
+function buildShowdown(match, parties, cfg) {
+  const teams = Array.from({ length: cfg.teams }, () => []);
+  const fit = n => { let best = -1, bl = -1; teams.forEach((t, i) => { if (t.length + n <= cfg.size && t.length > bl) { best = i; bl = t.length; } }); return best; };
+  for (const pt of parties) {
+    const k = pt.length <= cfg.size ? fit(pt.length) : -1;
+    if (k >= 0) { teams[k].push(...pt); continue; }
+    for (const p of pt) { const t = fit(1); if (t >= 0) teams[t].push(p); }
+  }
+  let slot = 0, bi = 0;
+  teams.forEach((t, gt) => {
+    for (let m = 0; m < cfg.size; m++) {
+      const p = t[m];
+      if (p) { p.slot = slot; match.slots.push({ slot, gt, id: p.id, n: p.name, h: p.hero, bot: false }); }
+      else match.slots.push({ slot, gt, id: null, n: BOT_NAMES[bi++ % BOT_NAMES.length], h: BOT_HEROES[Math.floor(Math.random() * BOT_HEROES.length)], bot: true });
+      slot++;
+    }
+  });
+}
+function startMatch(mode) {
+  const cap = capOf(mode);
+  const take = [];
+  let used = 0;
+  for (const e of [...queue.entries()].filter(([c, r]) => roomMode(r) === mode)) {
+    const n = e[1].players.size;
+    if (used + n <= cap) { take.push(e); used += n; }
+  }
+  pools[mode].last = 0;
+  if (!take.length) return;
+  const parties = take.map(([c, r]) => [...r.players.values()]).sort((a, b) => b.length - a.length);
+  const sdc = SD_CFG[mode];
+  const actual = mode === 'ranked' ? (Math.random() < 0.5 ? 'bounty' : 'knockout') : (sdc ? 'showdown' : mode);
+  const match = { id: ++matchId, mode: actual, clients: new Set(), slots: [], host: 0 };
+  if (sdc) buildShowdown(match, parties, sdc); else build3v3(match, parties);
   const humans = match.slots.filter(s => !s.bot);
   match.host = humans.length ? Math.min(...humans.map(s => s.id)) : 0;
-  const info = s => ({ n: s.n, h: s.h, slot: s.slot, id: s.id, bot: s.bot });
+  const info = s => ({ n: s.n, h: s.h, slot: s.slot, id: s.id, bot: s.bot, gt: s.gt });
   for (const c of wss.clients) {
     if (!c.player || c.readyState !== 1) continue;
     const mine = match.slots.find(s => s.id === c.player.id);
-    if (!mine) {
-      const side = T.blue.includes(c.player) ? 'blue' : (T.red.includes(c.player) ? 'red' : null);
-      if (side) send(c, { t: 'start', team: side, mode, allies: [], enemies: [] });   // не хватило места — бой с ботами без сети
-      continue;
-    }
+    if (!mine) continue;
     leaveMatch(c, false);
     c.match = match; match.clients.add(c);
-    send(c, {
-      t: 'start', mid: match.id, mode, host: match.host, team: mine.team, me: { slot: mine.slot, team: mine.team },
-      allies: match.slots.filter(s => s.team === mine.team && s.slot !== mine.slot).map(info),
-      enemies: match.slots.filter(s => s.team !== mine.team).map(info)
-    });
+    const base = { t: 'start', mid: match.id, mode: actual, host: match.host, ranked: mode === 'ranked' ? 1 : 0 };
+    if (sdc) {
+      send(c, Object.assign(base, {
+        sd: { v: mode.split(':')[1], teams: sdc.teams, size: sdc.size }, team: 'blue', me: { slot: mine.slot, team: 'blue', gt: mine.gt },
+        allies: match.slots.filter(s => s.gt === mine.gt && s.slot !== mine.slot).map(info),
+        enemies: match.slots.filter(s => s.gt !== mine.gt).map(info)
+      }));
+    } else {
+      send(c, Object.assign(base, {
+        team: mine.team, me: { slot: mine.slot, team: mine.team },
+        allies: match.slots.filter(s => s.team === mine.team && s.slot !== mine.slot).map(info),
+        enemies: match.slots.filter(s => s.team !== mine.team).map(info)
+      }));
+    }
   }
   if (match.clients.size) matches.add(match);
-  picked.forEach(([c, r]) => { r.players.forEach(p => { p.ready = false; }); queue.delete(c); });
-  pools[mode].last = 0;
+  take.forEach(([c, r]) => { r.players.forEach(p => { p.ready = false; }); queue.delete(c); });
 }
 
 // снимки состояния
@@ -434,13 +471,13 @@ setInterval(() => {
     else {
       if (cnt > pool.last) pool.t0 = now;
       pool.last = cnt;
-      if (cnt >= 6 || now - pool.t0 >= MM_WAIT) startMatch(md);
+      if (cnt >= capOf(md) || now - pool.t0 >= MM_WAIT) startMatch(md);
     }
     lefts[md] = Math.max(0, Math.ceil((MM_WAIT - (now - pool.t0)) / 1000));
   }
   for (const [code, room] of rooms) {
     const list = [...room.players.values()].map(p => ({ id: p.id, n: p.name, h: p.hero, tm: p.team, x: p.x, z: p.z, a: p.a, hp: p.hp, mx: p.max, al: p.alive, rd: p.ready ? 1 : 0, tr: p.tr || 0, pd: p.pid || '' }));
-    const msg = JSON.stringify({ t: 'snap', p: list, ts: now, lead: roomLead(room), md: roomMode(room), mm: queue.has(code) ? (() => { const md = roomMode(room); return { n: poolCount(md), left: lefts[md], mode: md }; })() : null });
+    const msg = JSON.stringify({ t: 'snap', p: list, ts: now, lead: roomLead(room), md: roomMode(room), mm: queue.has(code) ? (() => { const md = roomMode(room); return { n: poolCount(md), left: lefts[md], mode: md, cap: capOf(md) }; })() : null });
     for (const c of wss.clients) if (c.room === room && c.readyState === 1) c.send(msg);
   }
 }, TICK_MS);
