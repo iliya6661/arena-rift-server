@@ -99,43 +99,33 @@ async function handleAcc(req, res, url) {
   try { body = JSON.parse(await readBody(req, url === '/acc/save' ? MAX_SAVE + 4096 : 4096) || '{}'); }
   catch (e) { return accOut(res, 400, { ok: false, err: 'bad_request' }); }
   try {
-    if (url === '/acc/send') {
-      const email = normEmail(body.email);
-      if (!validEmail(email)) return accOut(res, 200, { ok: false, err: 'bad_email' });
-      if (!rateOk(ip, 'send', 12, 3600 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
-      const old = pendingCodes.get(email), now = Date.now();
-      if (old && now - old.sent < CODE_COOLDOWN) return accOut(res, 200, { ok: false, err: 'cooldown', wait: Math.ceil((CODE_COOLDOWN - (now - old.sent)) / 1000) });
-      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
-      try { await sendCodeMail(email, code); }
-      catch (e) {
-        console.error('Ошибка отправки письма:', e.message);
-        return accOut(res, 200, { ok: false, err: e.message === 'mail_off' ? 'mail_off' : 'mail_fail' });
-      }
-      pendingCodes.set(email, { h: sha(code + '|' + email), exp: now + CODE_TTL, tries: 0, sent: now });
-      if (pendingCodes.size > 5000) for (const [k, v] of pendingCodes) if (v.exp < now) pendingCodes.delete(k);
-      return accOut(res, 200, { ok: true, ttl: CODE_TTL / 1000 });
-    }
-    if (url === '/acc/verify') {
-      const email = normEmail(body.email), code = String(body.code || '').replace(/\D/g, '').slice(0, 6);
-      if (!rateOk(ip, 'verify', 40, 600 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
-      const p = pendingCodes.get(email);
-      if (!p || p.exp < Date.now()) return accOut(res, 200, { ok: false, err: 'expired' });
-      if (p.tries >= 5) { pendingCodes.delete(email); return accOut(res, 200, { ok: false, err: 'tries' }); }
-      p.tries++;
-      if (code.length !== 6 || p.h !== sha(code + '|' + email)) return accOut(res, 200, { ok: false, err: 'wrong', left: 5 - p.tries });
-      pendingCodes.delete(email);
-      let a = accounts.get(email);
+    if (url === '/acc/create') {
+      if (!rateOk(ip, 'create', 10, 3600 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
+      const ch = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let k = ''; for (let i = 0; i < 10; i++) k += ch[crypto.randomInt(0, ch.length)];
       const pid = /^[a-z0-9]{8,32}$/.test(String(body.pid || '')) ? String(body.pid) : '';
-      if (!a) { a = { email, rid: newRid(), pid, created: Date.now(), save: '', saveAt: 0, sess: [] }; accounts.set(email, a); }
+      const rid = newRid();
+      const a = { email: rid, rid, kh: sha(k + '|' + rid), pid, created: Date.now(), save: '', saveAt: 0, sess: [] };
+      accounts.set(rid, a);
+      const token = crypto.randomBytes(32).toString('hex');
+      a.sess.push({ h: sha(token), exp: Date.now() + SESSION_TTL });
+      dirty = true;
+      return accOut(res, 200, { ok: true, token, rid, key: k.slice(0, 5) + '-' + k.slice(5), pid: pid, email: '', hasSave: false, saveAt: 0 });
+    }
+    if (url === '/acc/login') {
+      const rid = String(body.rid || '').trim().toUpperCase().slice(0, 12), key = String(body.key || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+      if (!rateOk(ip, 'login', 20, 600 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
+      const a = accounts.get(rid);
+      if (!a || !a.kh || a.kh !== sha(key + '|' + rid)) return accOut(res, 200, { ok: false, err: 'wrong' });
       const token = crypto.randomBytes(32).toString('hex');
       a.sess = (a.sess || []).filter(s => s.exp > Date.now()).slice(-9);
       a.sess.push({ h: sha(token), exp: Date.now() + SESSION_TTL });
       dirty = true;
-      return accOut(res, 200, { ok: true, token, rid: a.rid, pid: a.pid || pid, email: maskEmail(email), hasSave: !!a.save, saveAt: a.saveAt || 0 });
+      return accOut(res, 200, { ok: true, token, rid: a.rid, pid: a.pid || '', email: '', hasSave: !!a.save, saveAt: a.saveAt || 0 });
     }
     const a = accByToken(body.token);
     if (!a) return accOut(res, 200, { ok: false, err: 'auth' });
-    if (url === '/acc/me') return accOut(res, 200, { ok: true, rid: a.rid, pid: a.pid, email: maskEmail(a.email), hasSave: !!a.save, saveAt: a.saveAt || 0 });
+    if (url === '/acc/me') return accOut(res, 200, { ok: true, rid: a.rid, pid: a.pid, email: '', hasSave: !!a.save, saveAt: a.saveAt || 0 });
     if (url === '/acc/save') {
       const d = String(body.data || '');
       if (!d || d.length > MAX_SAVE) return accOut(res, 200, { ok: false, err: 'size' });
