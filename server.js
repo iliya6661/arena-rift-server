@@ -102,21 +102,22 @@ async function handleAcc(req, res, url) {
     if (url === '/acc/create') {
       if (!rateOk(ip, 'create', 10, 3600 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
       const ch = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-      let k = ''; for (let i = 0; i < 10; i++) k += ch[crypto.randomInt(0, ch.length)];
+      let k = ''; for (let i = 0; i < 12; i++) k += ch[crypto.randomInt(0, ch.length)];
       const pid = /^[a-z0-9]{8,32}$/.test(String(body.pid || '')) ? String(body.pid) : '';
       const rid = newRid();
-      const a = { email: rid, rid, kh: sha(k + '|' + rid), pid, created: Date.now(), save: '', saveAt: 0, sess: [] };
+      const a = { email: rid, rid, kh: sha(k), pid, created: Date.now(), save: '', saveAt: 0, sess: [] };
       accounts.set(rid, a);
       const token = crypto.randomBytes(32).toString('hex');
       a.sess.push({ h: sha(token), exp: Date.now() + SESSION_TTL });
       dirty = true;
-      return accOut(res, 200, { ok: true, token, rid, key: k.slice(0, 5) + '-' + k.slice(5), pid: pid, email: '', hasSave: false, saveAt: 0 });
+      return accOut(res, 200, { ok: true, token, rid, key: k.slice(0, 4) + '-' + k.slice(4, 8) + '-' + k.slice(8), pid: pid, email: '', hasSave: false, saveAt: 0 });
     }
     if (url === '/acc/login') {
-      const rid = String(body.rid || '').trim().toUpperCase().slice(0, 12), key = String(body.key || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+      const key = String(body.key || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
       if (!rateOk(ip, 'login', 20, 600 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
-      const a = accounts.get(rid);
-      if (!a || !a.kh || a.kh !== sha(key + '|' + rid)) return accOut(res, 200, { ok: false, err: 'wrong' });
+      const kh = sha(key); let a = null;
+      if (key.length === 12) for (const x of accounts.values()) if (x.kh === kh) { a = x; break; }
+      if (!a) return accOut(res, 200, { ok: false, err: 'wrong' });
       const token = crypto.randomBytes(32).toString('hex');
       a.sess = (a.sess || []).filter(s => s.exp > Date.now()).slice(-9);
       a.sess.push({ h: sha(token), exp: Date.now() + SESSION_TTL });
