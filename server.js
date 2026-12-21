@@ -102,6 +102,7 @@ function lbSubmit(q) {
   pl.name = clean(q.get('n'), 12) || pl.name;
   pl.trophies = clampInt(q.get('tr'), 0, 10000000);
   pl.hero = clean(q.get('h'), 12) || 'fighter';
+  if (q.get('rk') !== null) pl.rk = clampInt(q.get('rk'), 0, 35);
   try {
     const ht = JSON.parse(q.get('ht') || '{}'), o = {}; let n = 0;
     for (const k in ht) { if (n++ >= 40) break; if (/^[a-z0-9_]{1,16}$/.test(k)) o[k] = clampInt(ht[k], 0, 100000); }
@@ -121,10 +122,15 @@ function genTag() {
 function clubView(c) {
   const ms = c.members.map(m => {
     const p = players.get(m.pid) || {};
-    return { pid: m.pid, name: p.name || '?', trophies: p.trophies || 0, role: m.role, online: online.has(m.pid), last: p.last || 0 };
+    return { pid: m.pid, name: p.name || '?', trophies: p.trophies || 0, rk: p.rk || 0, role: m.role, online: online.has(m.pid), last: p.last || 0 };
   }).sort((a, b) => b.trophies - a.trophies);
   return { tag: c.tag, name: c.name, desc: c.desc, type: c.type, req: c.req, count: ms.length,
     trophies: ms.reduce((n, m) => n + m.trophies, 0), members: ms, chat: c.chat.slice(-50) };
+}
+function pushPresence(pid, on) {                           // сообщаем тем, кто следит за этим игроком
+  const pl = players.get(pid) || {};
+  const msg = JSON.stringify({ t: 'fr_pres', pid, on: on ? 1 : 0, n: pl.name || '', tr: pl.trophies || 0, rk: pl.rk || 0, last: pl.last || Date.now() });
+  online.forEach(w => { if (w.watch && w.watch.has(pid) && w.readyState === 1) w.send(msg); });
 }
 function sendClub(ws) {
   const p = players.get(ws.pid);
@@ -248,7 +254,7 @@ wss.on('connection', (ws) => {
   ws.player = null; ws.room = null;
 
   ws.on('message', (raw) => {
-    if (raw.length > 2048) return;
+    if (raw.length > 4096) return;
     let m; try { m = JSON.parse(raw); } catch { return; }
 
     if (m.t === 'join' && !ws.player) {
@@ -262,7 +268,7 @@ wss.on('connection', (ws) => {
       ws.player = {
         pid: ws.fpid, id, card: cleanCard(m.card), name: String(m.name || 'Игрок').slice(0, 12), hero: String(m.hero || 'fighter').slice(0, 12),
         team: blue <= room.players.size - blue ? 'blue' : 'red',
-        x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, mode: normMode(m.mode), tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), last: Date.now()
+        x: 0, z: 0, a: 0, hp: 100, max: 100, alive: true, shots: 0, ready: false, mode: normMode(m.mode), tr: Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))), rk: clampInt(m.rk, 0, 35), last: Date.now()
       };
       ws.room = room; room.players.set(id, ws.player); ws.code = code;
       send(ws, { t: 'welcome', id, team: ws.player.team, room: code, v: 13 });
@@ -295,9 +301,21 @@ wss.on('connection', (ws) => {
       if (!pl) { pl = { pid, name: 'Игрок', trophies: 0, club: null, last: 0, first: Date.now() }; players.set(pid, pl); }
       pl.name = clean(m.name, 12) || pl.name;
       pl.trophies = Math.max(0, Math.min(10000000, Math.floor(num(m.trophies, pl.trophies))));
+      if (m.rk !== undefined) pl.rk = clampInt(m.rk, 0, 35);
       pl.last = Date.now(); dirty = true;
+      const wasOn = online.has(pid);
       online.set(pid, ws);
+      if (!wasOn) pushPresence(pid, 1);
       return sendClub(ws);
+    }
+    if (m.t === 'fr_status' && ws.pid) {                       // статус «в сети» и ранги друзей
+      const ids = (Array.isArray(m.pids) ? m.pids : []).slice(0, 100).map(String).filter(x => /^[a-z0-9]{8,32}$/.test(x));
+      ws.watch = new Set(ids);
+      const list = ids.map(id => {
+        const pl = players.get(id);
+        return { pid: id, on: online.has(id) ? 1 : 0, last: pl ? pl.last || 0 : 0, tr: pl ? pl.trophies || 0 : 0, rk: pl ? pl.rk || 0 : 0, n: pl ? pl.name : '' };
+      });
+      return send(ws, { t: 'fr_status', list });
     }
     if (typeof m.t === 'string' && m.t.startsWith('club_') && ws.pid) return clubMsg(ws, m);
     if (ws.pid && (m.t === 'soc_fr' || m.t === 'soc_inv')) {      // друзья и приглашения в команду (через постоянное соединение)
@@ -308,7 +326,7 @@ wss.on('connection', (ws) => {
       if (frRate.size > 5000) frRate.clear();
       frRate.set(key, now);
       const pl = players.get(ws.pid) || { name: 'Игрок', trophies: 0 };
-      const from = { pid: ws.pid, n: pl.name, tr: pl.trophies || 0 };
+      const from = { pid: ws.pid, n: pl.name, tr: pl.trophies || 0, rk: pl.rk || 0 };
       const out = JSON.stringify(m.t === 'soc_fr'
         ? { t: m.kind === 'acc' ? 'fr_acc' : 'fr_req', from }
         : { t: 'team_inv', from, code: String(m.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) });
@@ -345,7 +363,7 @@ wss.on('connection', (ws) => {
     if (m.t === 'state') {          // позиция и состояние бойца
       p.x = num(m.x); p.z = num(m.z); p.a = num(m.a);
       p.hp = num(m.hp, p.hp); p.max = num(m.max, p.max); p.alive = !!m.alive;
-      p.hero = String(m.hero || p.hero).slice(0, 12); if (m.mode) p.mode = normMode(m.mode); if (m.tr !== undefined) p.tr = Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))); p.last = Date.now();
+      p.hero = String(m.hero || p.hero).slice(0, 12); if (m.mode) p.mode = normMode(m.mode); if (m.tr !== undefined) p.tr = Math.max(0, Math.min(10000000, Math.floor(num(m.tr)))); if (m.rk !== undefined) p.rk = clampInt(m.rk, 0, 35); p.last = Date.now();
     } else if (m.t === 'ready') {
       p.ready = !!m.v; if (typeof m.card === 'string') p.card = cleanCard(m.card); if (m.mode) p.mode = normMode(m.mode); syncQueue(ws.code, ws.room);
     } else if (m.t === 'shoot') {   // выстрел, чтобы остальные увидели снаряд
@@ -361,6 +379,7 @@ wss.on('connection', (ws) => {
       online.delete(ws.pid);
       const pl = players.get(ws.pid);
       if (pl) { pl.last = Date.now(); dirty = true; }
+      pushPresence(ws.pid, 0);
     }
     leaveMatch(ws, true);
     if (ws.room && ws.player) {
@@ -435,7 +454,7 @@ function build3v3(match, parties) {
   for (const team of ['blue', 'red']) {
     for (let i = 0; i < 3; i++) {
       const p = T[team][i], slot = (team === 'blue' ? 0 : 3) + i;
-      if (p) { p.slot = slot; match.slots.push({ slot, team, id: p.id, n: p.name, h: p.hero, pd: p.pid || '', cd: p.card || '', bot: false }); }
+      if (p) { p.slot = slot; match.slots.push({ slot, team, id: p.id, n: p.name, h: p.hero, pd: p.pid || '', cd: p.card || '', rk: p.rk || 0, bot: false }); }
       else match.slots.push({ slot, team, id: null, n: BOT_NAMES[bi++ % BOT_NAMES.length], h: BOT_HEROES[Math.floor(Math.random() * BOT_HEROES.length)], bot: true });
     }
   }
@@ -452,7 +471,7 @@ function buildShowdown(match, parties, cfg) {
   teams.forEach((t, gt) => {
     for (let m = 0; m < cfg.size; m++) {
       const p = t[m];
-      if (p) { p.slot = slot; match.slots.push({ slot, gt, id: p.id, n: p.name, h: p.hero, pd: p.pid || '', cd: p.card || '', bot: false }); }
+      if (p) { p.slot = slot; match.slots.push({ slot, gt, id: p.id, n: p.name, h: p.hero, pd: p.pid || '', cd: p.card || '', rk: p.rk || 0, bot: false }); }
       else match.slots.push({ slot, gt, id: null, n: BOT_NAMES[bi++ % BOT_NAMES.length], h: BOT_HEROES[Math.floor(Math.random() * BOT_HEROES.length)], bot: true });
       slot++;
     }
@@ -460,7 +479,7 @@ function buildShowdown(match, parties, cfg) {
 }
 function sendStarts(match, only) {
   const mode = match.key, sdc = match.sdc, actual = match.mode;
-  const info = s => ({ n: s.n, h: s.h, slot: s.slot, id: s.id, bot: s.bot, gt: s.gt, pd: s.pd || '', cd: s.cd || '' });
+  const info = s => ({ n: s.n, h: s.h, slot: s.slot, id: s.id, bot: s.bot, gt: s.gt, pd: s.pd || '', cd: s.cd || '', rk: s.rk || 0 });
   for (const c of wss.clients) {
     if (!c.player || c.readyState !== 1) continue;
     if (only && !only.has(c)) continue;
@@ -539,7 +558,7 @@ setInterval(() => {
     lefts[md] = Math.max(0, Math.ceil((MM_WAIT - (now - pool.t0)) / 1000));
   }
   for (const [code, room] of rooms) {
-    const list = [...room.players.values()].map(p => ({ id: p.id, n: p.name, h: p.hero, tm: p.team, x: p.x, z: p.z, a: p.a, hp: p.hp, mx: p.max, al: p.alive, rd: p.ready ? 1 : 0, tr: p.tr || 0, pd: p.pid || '' }));
+    const list = [...room.players.values()].map(p => ({ id: p.id, n: p.name, h: p.hero, tm: p.team, x: p.x, z: p.z, a: p.a, hp: p.hp, mx: p.max, al: p.alive, rd: p.ready ? 1 : 0, tr: p.tr || 0, rk: p.rk || 0, pd: p.pid || '' }));
     const msg = JSON.stringify({ t: 'snap', p: list, ts: now, lead: roomLead(room), md: roomMode(room), mm: (queue.has(code) && !isFr(roomMode(room))) ? (() => { const md = roomMode(room); return { n: poolCount(md), left: lefts[md], mode: md, cap: capOf(md) }; })() : null });
     for (const c of wss.clients) if (c.room === room && c.readyState === 1) c.send(msg);
   }
