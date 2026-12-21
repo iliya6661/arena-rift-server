@@ -8,6 +8,8 @@ const TICK_MS = 66;          // ~15 снимков в секунду
 const MAX_PER_ROOM = 6;
 const rooms = new Map();     // code -> { players:Map, created }
 let nextId = 1;
+const sys = { maint: null, gifts: [] };   // технический перерыв и подарки от администратора
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
 
 
 // ---------- аккаунты Rift ID: вход по коду из письма + облачное сохранение ----------
@@ -152,8 +154,86 @@ async function handleAcc(req, res, url) {
   }
 }
 
+
+// ---------- админка: технический перерыв и подарки ----------
+function adminOk(k) {
+  if (!ADMIN_KEY) return false;
+  const a = crypto.createHash('sha256').update(String(k || '')).digest(), b = crypto.createHash('sha256').update(ADMIN_KEY).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+function sysClean() {
+  const now = Date.now();
+  if (sys.maint && sys.maint.endAt <= now) { sys.maint = null; dirty = true; }
+  const n = sys.gifts.length;
+  sys.gifts = sys.gifts.filter(g => now - g.ts < 30 * 24 * 3600 * 1000).slice(-300);
+  if (sys.gifts.length !== n) dirty = true;
+}
+function giftFor(pid) { return sys.gifts.filter(g => (g.to === 'all' || g.to === pid) && !(g.done || []).includes(pid)); }
+async function handleSys(req, res, url) {
+  if (req.method === 'OPTIONS') { res.writeHead(204, accHdr()); return res.end(); }
+  if (req.method !== 'POST') return accOut(res, 405, { ok: false, err: 'method' });
+  const ip = clientIp(req);
+  let body;
+  try { body = JSON.parse(await readBody(req, 4096) || '{}'); } catch (e) { return accOut(res, 400, { ok: false, err: 'bad_request' }); }
+  sysClean();
+  const now = Date.now();
+  if (url === '/sys/state') {
+    if (!rateOk(ip, 'sys', 120, 60 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
+    const pid = String(body.pid || '');
+    const m = sys.maint;
+    return accOut(res, 200, { ok: true, now, maint: m ? { startAt: m.startAt, endAt: m.endAt, msg: m.msg } : null, gifts: /^[a-z0-9]{8,32}$/.test(pid) ? giftFor(pid).length : 0 });
+  }
+  if (url === '/sys/claim') {
+    if (!rateOk(ip, 'claim', 30, 60 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
+    const pid = String(body.pid || '');
+    if (!/^[a-z0-9]{8,32}$/.test(pid)) return accOut(res, 200, { ok: false, err: 'bad' });
+    const list = giftFor(pid);
+    list.forEach(g => { (g.done = g.done || []).push(pid); });
+    if (list.length) dirty = true;
+    return accOut(res, 200, { ok: true, gifts: list.map(g => ({ id: g.id, t: g.t, d: g.d, r: g.r })) });
+  }
+  if (url.startsWith('/admin/')) {
+    if (!ADMIN_KEY) return accOut(res, 200, { ok: false, err: 'off' });
+    if (!rateOk(ip, 'admin', 40, 10 * 60 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
+    if (!adminOk(body.key)) return accOut(res, 200, { ok: false, err: 'auth' });
+    const info = () => { let online = 0; try { online = wss.clients.size; } catch (e) {} return { ok: true, now: Date.now(), maint: sys.maint, accounts: accounts.size, players: players.size, online, gifts: sys.gifts.length }; };
+    if (url === '/admin/info') return accOut(res, 200, info());
+    if (url === '/admin/maint') {
+      if (body.clear) { sys.maint = null; }
+      else {
+        const inMin = Math.max(0, Math.min(1440, Number(body.inMin) || 0)), durMin = Math.max(1, Math.min(1440, Number(body.durMin) || 0));
+        if (!durMin) return accOut(res, 200, { ok: false, err: 'bad' });
+        sys.maint = { startAt: now + inMin * 60000, endAt: now + (inMin + durMin) * 60000, msg: String(body.msg || '').slice(0, 140) };
+      }
+      dirty = true; return accOut(res, 200, info());
+    }
+    if (url === '/admin/give') {
+      const src = (body.r && typeof body.r === 'object') ? body.r : {}, r = {};
+      const CUR = ['coins', 'gems', 'power', 'keys', 'drops', 'bdrops'];
+      for (const k of Object.keys(src)) {
+        const v = Math.round(Number(src[k]) || 0);
+        if (CUR.includes(k)) { if (v > 0) r[k] = Math.min(v, 1000000); }
+        else if (/^h:[a-z0-9_]{1,16}$/.test(k)) { if (v > 0) r[k] = 1; }
+        else if (/^t:[a-z0-9_]{1,16}$/.test(k)) { if (v > 0) r[k] = Math.min(v, 2000); }
+      }
+      if (!Object.keys(r).length) return accOut(res, 200, { ok: false, err: 'empty' });
+      let to = String(body.to || '').trim();
+      if (!to) return accOut(res, 200, { ok: false, err: 'bad' });
+      if (to.toLowerCase() === 'all' || to === 'все') to = 'all';
+      else if (/^rf-/i.test(to)) { const a = accounts.get(to.toUpperCase()); if (!a) return accOut(res, 200, { ok: false, err: 'notfound' }); if (!a.pid) return accOut(res, 200, { ok: false, err: 'nopid' }); to = a.pid; }
+      else if (!/^[a-z0-9]{8,32}$/.test(to)) return accOut(res, 200, { ok: false, err: 'bad' });
+      const g = { id: 'adm' + crypto.randomBytes(6).toString('hex'), ts: now, to, t: String(body.title || '').trim().slice(0, 60) || 'Подарок от администрации',
+        d: String(body.text || '').trim().slice(0, 200) || 'Держи награду!', r, done: [] };
+      sys.gifts.push(g); dirty = true;
+      return accOut(res, 200, Object.assign(info(), { to }));
+    }
+  }
+  return accOut(res, 404, { ok: false, err: 'nf' });
+}
+
 const server = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
+  if (url.startsWith('/sys/') || url.startsWith('/admin')) return handleSys(req, res, url);
   if (url.startsWith('/acc/')) return handleAcc(req, res, url);
   if (url === '/health' || url === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
@@ -223,6 +303,7 @@ function applyState(d) {
   (d.players || []).forEach(p => players.set(p.pid, Object.assign(players.get(p.pid) || {}, p)));
   (d.clubs || []).forEach(c => clubs.set(c.tag, c));
   (d.accounts || []).forEach(a => accounts.set(a.email, a));
+  if (d.sys) { sys.maint = d.sys.maint || null; sys.gifts = d.sys.gifts || []; }
 }
 async function loadState() {
   if (pool) {
@@ -244,7 +325,7 @@ async function loadState() {
 async function saveState() {
   if (!stateLoaded || !dirty) return;
   dirty = false;
-  const body = JSON.stringify({ players: [...players.values()], clubs: [...clubs.values()], accounts: [...accounts.values()] });
+  const body = JSON.stringify({ players: [...players.values()], clubs: [...clubs.values()], accounts: [...accounts.values()], sys });
   if (pool) {
     try {
       await pool.query('INSERT INTO arena_state (id, data, updated) VALUES (1, $1::jsonb, now()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated = now()', [body]);
