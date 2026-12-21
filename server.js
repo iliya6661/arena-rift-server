@@ -9,8 +9,161 @@ const MAX_PER_ROOM = 6;
 const rooms = new Map();     // code -> { players:Map, created }
 let nextId = 1;
 
+
+// ---------- аккаунты Rift ID: вход по коду из письма + облачное сохранение ----------
+const crypto = require('crypto');
+const SMTP_HOST = process.env.SMTP_HOST || '', SMTP_PORT = parseInt(process.env.SMTP_PORT || '465', 10);
+const SMTP_USER = process.env.SMTP_USER || '', SMTP_PASS = process.env.SMTP_PASS || '';
+const MAIL_FROM = process.env.MAIL_FROM || (SMTP_USER ? 'Arena Rift <' + SMTP_USER + '>' : '');
+const CODE_TTL = 10 * 60 * 1000, CODE_COOLDOWN = 60 * 1000, SESSION_TTL = 90 * 24 * 3600 * 1000, MAX_SAVE = 250 * 1024;
+const pendingCodes = new Map();      // email -> { h, exp, tries, sent }
+const accRate = new Map();           // ip|kind -> { n, t }
+let mailer = null;
+const sha = s => crypto.createHash('sha256').update(String(s)).digest('hex');
+function accHdr() { return { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'content-type', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Cache-Control': 'no-store' }; }
+function accOut(res, code, obj) { res.writeHead(code, accHdr()); res.end(JSON.stringify(obj)); }
+function clientIp(req) { return String((req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '?'); }
+function rateOk(ip, kind, max, windowMs) {
+  const k = ip + '|' + kind, now = Date.now();
+  let r = accRate.get(k);
+  if (!r || now - r.t > windowMs) r = { n: 0, t: now };
+  r.n++; accRate.set(k, r);
+  if (accRate.size > 5000) for (const [kk, v] of accRate) if (now - v.t > windowMs) accRate.delete(kk);
+  return r.n <= max;
+}
+const normEmail = e => String(e || '').trim().toLowerCase().slice(0, 120);
+const validEmail = e => /^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']{2,}$/.test(e);
+function maskEmail(e) { const [u, d] = e.split('@'); return (u.length <= 2 ? u[0] + '*' : u.slice(0, 2) + '***') + '@' + d; }
+function newRid() {
+  const ch = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (;;) {
+    let s = 'RF-';
+    for (let i = 0; i < 6; i++) s += ch[crypto.randomInt(0, ch.length)];
+    if (![...accounts.values()].some(a => a.rid === s)) return s;
+  }
+}
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > limit) { reject(new Error('big')); req.destroy(); return; } chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+function mailHtml(code) {
+  const digits = code.split('').map(d => '<td align="center" width="52" height="64" style="width:52px;height:64px;background:#1b1560;border:2px solid #6a5cff;border-radius:12px;font-family:Arial,Helvetica,sans-serif;font-size:34px;font-weight:900;color:#ffd23f;">' + d + '</td><td width="8"></td>').join('');
+  return '<!doctype html><html><body style="margin:0;padding:0;background:#05050c;">' +
+  '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#05050c;padding:24px 12px;"><tr><td align="center">' +
+  '<table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#0c0f3a;border-radius:22px;overflow:hidden;border:1px solid #2c2f8f;">' +
+  '<tr><td align="center" style="background:#2a2f8a;background-image:linear-gradient(135deg,#3b3fd0,#7b2cff 55%,#ff4f8a);padding:34px 20px 26px;">' +
+  '<div style="font-family:Arial,Helvetica,sans-serif;font-size:44px;line-height:1;">🛡️⚡</div>' +
+  '<div style="font-family:Arial,Helvetica,sans-serif;font-size:34px;font-weight:900;font-style:italic;letter-spacing:1px;color:#ffffff;margin-top:8px;">ARENA <span style="color:#ffd23f;">RIFT</span></div>' +
+  '<div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;letter-spacing:4px;color:#e4dcff;margin-top:6px;">RIFT GAMES</div></td></tr>' +
+  '<tr><td align="center" style="padding:32px 28px 8px;font-family:Arial,Helvetica,sans-serif;color:#ffffff;">' +
+  '<div style="font-size:22px;font-weight:800;">Твой код для входа</div>' +
+  '<div style="font-size:15px;line-height:1.5;color:#b9bff0;margin-top:10px;">Введи этот код в игре, чтобы привязать почту к Rift ID и сохранить прогресс в облаке.</div></td></tr>' +
+  '<tr><td align="center" style="padding:22px 20px 10px;"><table role="presentation" cellpadding="0" cellspacing="0"><tr>' + digits + '</tr></table></td></tr>' +
+  '<tr><td align="center" style="padding:18px 28px 6px;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#ffd23f;font-weight:700;">⏱ Код действует 10 минут</td></tr>' +
+  '<tr><td align="center" style="padding:16px 28px 30px;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:1.55;color:#8e95c9;">Никому не сообщай этот код — даже тем, кто представляется поддержкой игры.<br>Если ты не запрашивал вход, просто проигнорируй это письмо.</td></tr>' +
+  '<tr><td align="center" style="background:#080a2a;padding:16px;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#6c73ad;">© Rift Games · Arena Rift</td></tr>' +
+  '</table></td></tr></table></body></html>';
+}
+async function sendCodeMail(to, code) {
+  if (!SMTP_HOST || !SMTP_USER || !SMTP_PASS) throw new Error('mail_off');
+  if (!mailer) {
+    const nm = require('nodemailer');
+    mailer = nm.createTransport({ host: SMTP_HOST, port: SMTP_PORT, secure: SMTP_PORT === 465, auth: { user: SMTP_USER, pass: SMTP_PASS }, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000 });
+  }
+  await mailer.sendMail({
+    from: MAIL_FROM, to,
+    subject: 'Arena Rift · твой код входа ' + code,
+    text: 'Твой код для входа в Arena Rift: ' + code + '\nКод действует 10 минут. Никому его не сообщай.\nЕсли ты не запрашивал вход, проигнорируй это письмо.',
+    html: mailHtml(code)
+  });
+}
+function accByToken(token) {
+  token = String(token || '');
+  if (token.length < 20 || token.length > 100) return null;
+  const h = sha(token), now = Date.now();
+  for (const a of accounts.values()) {
+    a.sess = (a.sess || []).filter(s => s.exp > now);
+    if (a.sess.some(s => s.h === h)) return a;
+  }
+  return null;
+}
+async function handleAcc(req, res, url) {
+  if (req.method === 'OPTIONS') { res.writeHead(204, accHdr()); return res.end(); }
+  if (req.method !== 'POST') return accOut(res, 405, { ok: false, err: 'method' });
+  const ip = clientIp(req);
+  let body;
+  try { body = JSON.parse(await readBody(req, url === '/acc/save' ? MAX_SAVE + 4096 : 4096) || '{}'); }
+  catch (e) { return accOut(res, 400, { ok: false, err: 'bad_request' }); }
+  try {
+    if (url === '/acc/send') {
+      const email = normEmail(body.email);
+      if (!validEmail(email)) return accOut(res, 200, { ok: false, err: 'bad_email' });
+      if (!rateOk(ip, 'send', 12, 3600 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
+      const old = pendingCodes.get(email), now = Date.now();
+      if (old && now - old.sent < CODE_COOLDOWN) return accOut(res, 200, { ok: false, err: 'cooldown', wait: Math.ceil((CODE_COOLDOWN - (now - old.sent)) / 1000) });
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+      try { await sendCodeMail(email, code); }
+      catch (e) {
+        console.error('Ошибка отправки письма:', e.message);
+        return accOut(res, 200, { ok: false, err: e.message === 'mail_off' ? 'mail_off' : 'mail_fail' });
+      }
+      pendingCodes.set(email, { h: sha(code + '|' + email), exp: now + CODE_TTL, tries: 0, sent: now });
+      if (pendingCodes.size > 5000) for (const [k, v] of pendingCodes) if (v.exp < now) pendingCodes.delete(k);
+      return accOut(res, 200, { ok: true, ttl: CODE_TTL / 1000 });
+    }
+    if (url === '/acc/verify') {
+      const email = normEmail(body.email), code = String(body.code || '').replace(/\D/g, '').slice(0, 6);
+      if (!rateOk(ip, 'verify', 40, 600 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
+      const p = pendingCodes.get(email);
+      if (!p || p.exp < Date.now()) return accOut(res, 200, { ok: false, err: 'expired' });
+      if (p.tries >= 5) { pendingCodes.delete(email); return accOut(res, 200, { ok: false, err: 'tries' }); }
+      p.tries++;
+      if (code.length !== 6 || p.h !== sha(code + '|' + email)) return accOut(res, 200, { ok: false, err: 'wrong', left: 5 - p.tries });
+      pendingCodes.delete(email);
+      let a = accounts.get(email);
+      const pid = /^[a-z0-9]{8,32}$/.test(String(body.pid || '')) ? String(body.pid) : '';
+      if (!a) { a = { email, rid: newRid(), pid, created: Date.now(), save: '', saveAt: 0, sess: [] }; accounts.set(email, a); }
+      const token = crypto.randomBytes(32).toString('hex');
+      a.sess = (a.sess || []).filter(s => s.exp > Date.now()).slice(-9);
+      a.sess.push({ h: sha(token), exp: Date.now() + SESSION_TTL });
+      dirty = true;
+      return accOut(res, 200, { ok: true, token, rid: a.rid, pid: a.pid || pid, email: maskEmail(email), hasSave: !!a.save, saveAt: a.saveAt || 0 });
+    }
+    const a = accByToken(body.token);
+    if (!a) return accOut(res, 200, { ok: false, err: 'auth' });
+    if (url === '/acc/me') return accOut(res, 200, { ok: true, rid: a.rid, pid: a.pid, email: maskEmail(a.email), hasSave: !!a.save, saveAt: a.saveAt || 0 });
+    if (url === '/acc/save') {
+      const d = String(body.data || '');
+      if (!d || d.length > MAX_SAVE) return accOut(res, 200, { ok: false, err: 'size' });
+      try { JSON.parse(d); } catch (e) { return accOut(res, 200, { ok: false, err: 'bad_data' }); }
+      if (!rateOk(ip, 'save', 120, 3600 * 1000)) return accOut(res, 200, { ok: false, err: 'rate' });
+      a.save = d; a.saveAt = Date.now();
+      if (!a.pid && /^[a-z0-9]{8,32}$/.test(String(body.pid || ''))) a.pid = String(body.pid);
+      dirty = true;
+      return accOut(res, 200, { ok: true, at: a.saveAt });
+    }
+    if (url === '/acc/load') {
+      if (!a.save) return accOut(res, 200, { ok: false, err: 'nosave' });
+      return accOut(res, 200, { ok: true, data: a.save, at: a.saveAt, pid: a.pid });
+    }
+    if (url === '/acc/logout') {
+      const h = sha(String(body.token)); a.sess = (a.sess || []).filter(s => s.h !== h); dirty = true;
+      return accOut(res, 200, { ok: true });
+    }
+    return accOut(res, 404, { ok: false, err: 'not_found' });
+  } catch (e) {
+    console.error('acc error:', e.message);
+    return accOut(res, 500, { ok: false, err: 'server' });
+  }
+}
+
 const server = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
+  if (url.startsWith('/acc/')) return handleAcc(req, res, url);
   if (url === '/health' || url === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
     let players = 0; rooms.forEach(r => players += r.players.size);
@@ -56,7 +209,7 @@ function send(ws, obj) { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); 
 // ---------- клубы ----------
 const fs = require('fs');
 const DB_FILE = 'data.json';
-const players = new Map(), clubs = new Map(), online = new Map();
+const players = new Map(), clubs = new Map(), online = new Map(), accounts = new Map();
 let dirty = false, stateLoaded = false;
 
 // Постоянное хранилище: PostgreSQL (переменная DATABASE_URL), иначе файл data.json (на бесплатных хостингах он стирается).
@@ -78,6 +231,7 @@ if (DB_URL) {
 function applyState(d) {
   (d.players || []).forEach(p => players.set(p.pid, Object.assign(players.get(p.pid) || {}, p)));
   (d.clubs || []).forEach(c => clubs.set(c.tag, c));
+  (d.accounts || []).forEach(a => accounts.set(a.email, a));
 }
 async function loadState() {
   if (pool) {
@@ -99,7 +253,7 @@ async function loadState() {
 async function saveState() {
   if (!stateLoaded || !dirty) return;
   dirty = false;
-  const body = JSON.stringify({ players: [...players.values()], clubs: [...clubs.values()] });
+  const body = JSON.stringify({ players: [...players.values()], clubs: [...clubs.values()], accounts: [...accounts.values()] });
   if (pool) {
     try {
       await pool.query('INSERT INTO arena_state (id, data, updated) VALUES (1, $1::jsonb, now()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated = now()', [body]);
